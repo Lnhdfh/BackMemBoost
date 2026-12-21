@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="570" height="88" viewBox="0 0 285 44" role="img" aria-labelledby="title">
+  <title id="title">BackMemBoost showing 42% memory usage, a 256 MiB decrease, and the collapsed edge grip</title>
+  <g fill="#161d28" stroke="#404d5c">
+    <rect x="2.5" y="2.5" width="99" height="39" rx="8"/>
+    <rect x="128.5" y="2.5" width="99" height="39" rx="8"/>
+    <rect x="265.5" y="2.5" width="7" height="39" rx="3.5"/>
+  </g>
+  <g fill="none" stroke-width="3">
+    <circle cx="26" cy="22" r="10" stroke="#364352"/>
+    <circle cx="26" cy="22" r="10" stroke="#4fe0c1" stroke-dasharray="26.39 62.83" transform="rotate(-90 26 22)"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif" font-weight="600" text-anchor="middle">
+    <text x="66" y="29.5" fill="#f5f7fb" font-size="21">42%</text>
+    <text x="178" y="27.5" fill="#4fe0c1" font-size="16">−256.0 MiB</text>
+  </g>
+  <path fill="#4fe0c1" d="M267 12h4v20h-4z"/>
+  <g fill="#8293a8">
+    <circle cx="115" cy="22" r="1.5"/>
+    <circle cx="241" cy="22" r="1.5"/>
+  </g>
+</svg>

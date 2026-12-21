@@ -1,0 +1,14 @@
+# Build and release artifacts
+/.build/
+/.zig-cache/
+/zig-out/
+*.obj
+*.pdb
+*.exe
+/SHA256SUMS.txt
+
+# Local workspace files
+/.vs/
+/.vscode/
+Thumbs.db
+Desktop.ini
