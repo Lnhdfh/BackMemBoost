@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Windows 11 桌面内存浮窗，单文件仅 <strong>16.5 KiB</strong>，支持一键清理后台应用内存。<br>
+  Windows 11 桌面内存浮窗，单文件仅 <strong>101 KiB</strong>，支持一键清理后台应用内存。<br>
   <strong>空闲时独占物理内存约 1 MiB</strong> · <strong>无需管理员权限</strong> · <strong>零第三方运行依赖</strong>
 </p>
 
@@ -28,7 +28,9 @@ BackMemBoost 在桌面上显示全机物理内存使用率。**只有左键单�
 2. 以普通用户身份双击运行，首次启动时浮窗位于主屏右下角。
 3. 按住左键拖动到合适的位置。先最小化希望清理的应用，再单击浮窗。每次单击都会检查**所有符合条件的后台应用**。
 
-**系统要求**为 Windows 11 x64。清理功能需要 Windows 11 22H2 安装 2023 年 9 月累积更新或更新版本，以读取[私有工作集](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)。无法读取该数据时，程序会跳过对应进程。
+**升级到 [v1.1.0](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.0)** 时，右键单击浮窗并选择**退出**，在原目录替换 EXE 后重新运行。已保存的位置和开机自启设置会保留。
+
+**系统要求**为 Windows 11 x64。清理功能使用的[私有工作集计数器](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)需要 Windows 11 22H2 安装 2023 年 9 月累积更新或更新版本。无法读取进程内存计数时，程序会跳过对应进程。
 
 发行版只有一个未签名的 EXE 文件。如需校验下载内容，在文件所在目录用 PowerShell 运行以下命令，将输出与同一版本的 [SHA256SUMS.txt](https://github.com/Lnhdfh/BackMemBoost/releases/latest/download/SHA256SUMS.txt) 对照。
 
@@ -40,7 +42,7 @@ Get-FileHash .\BackMemBoost.exe -Algorithm SHA256
 
 | 操作 | 效果 |
 | --- | --- |
-| 左键单击 | 清理一次符合条件的后台进程。显示结果的 3 秒内，重复单击不会再次清理或延长显示时间。 |
+| 左键单击 | 清理一次符合条件的后台进程。检查期间及显示结果的 3 秒内，重复单击不会再次清理或延长显示时间。 |
 | 按住左键拖动 | 在显示器之间移动，自动避开任务栏。松手时记住位置，拖动不会清理。 |
 | 拖到边缘松手 | 吸附到最近的一条边，鼠标移开后收成细条。悬停展开，拖离边缘可取消自动隐藏。 |
 | 右键 → **开机自启** | 切换当前用户登录时自动启动，默认关闭。 |
@@ -57,6 +59,7 @@ Get-FileHash .\BackMemBoost.exe -Algorithm SHA256
 | 绿色 `−256.0 MiB` | 全机已用内存减少了 256 MiB。 |
 | 黄色 `+32.0 MiB` | 全机已用内存增加了 32 MiB。 |
 | 白色 `0 KiB` | 已用内存没有净变化。 |
+| `检查中…` | 正在检查额外候选进程是否空闲。 |
 | `无可清理项` | 没有进程成功收缩工作集。 |
 | `检查失败` / `读取失败` | 无法完成进程检查或读取内存数据。 |
 
@@ -66,21 +69,28 @@ Get-FileHash .\BackMemBoost.exe -Algorithm SHA256
 
 BackMemBoost 调用 Windows 的 [EmptyWorkingSet](https://learn.microsoft.com/windows/win32/api/psapi/nf-psapi-emptyworkingset) 请求收缩符合条件的进程工作集。应用继续运行，再次访问相关内存页时可能短暂变慢，内存占用也可能回升。
 
-- **保护前台应用**。仅考虑当前登录会话中已最小化的桌面应用和部分收起到托盘的应用。同一路径的 EXE 只要有前台窗口或可见且未最小化的窗口，整组都会跳过。
-- **每个进程独立判断**。私有工作集至少达到 8 MiB 才会尝试清理。主进程和使用同一 EXE 的直接子进程分别判断，小主进程不会阻止符合条件的大子进程参与清理。
-- **按需申请权限**。跳过浮窗自身、桌面外壳、系统关键进程、扫描开始后才创建的进程，以及无法确认身份、权限或内存读数的目标。清理前再次核对进程身份和前台状态。程序不提权，也不清空系统缓存。
+| 筛选范围 | 私有工作集 | 总工作集 |
+| --- | ---: | ---: |
+| 已最小化的应用、可识别的托盘主窗口及其常规助手 | ≥ 8 MiB | ≥ 64 MiB |
+| 通过额外空闲检查的进程 | ≥ 2 MiB | ≥ 24 MiB |
+
+每个进程独立判断，达到所在行的**任一门槛**即可。主进程占用小也不会阻止符合条件的子进程参与清理。总工作集含共享内存页，浮窗始终显示全机实际变化。
+
+额外检查覆盖小型进程、隐藏的工具窗口、部分无主窗口的图形应用、位于 `bin` 或 `resources` 等常见子目录的助手，以及能核实后台宿主的 WebView2 进程。新增对象须已运行至少 30 秒，优先级不高于普通。程序间隔约 180 毫秒读取两次 [CPU 周期](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime)和[读写次数](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters)。目标或受检查的宿主进程链有活动时会跳过该目标。短时采样可能漏掉间歇性任务。所有候选共用一次观察期，仅在单击后执行。
+
+每次扫描都核对进程创建时间和登录会话。前台窗口及可见且未最小化的窗口会保护跨目录的关联进程和同一路径的其他 EXE 实例。前台进程变化时停止清理。程序跳过浮窗自身、桌面外壳、系统关键进程和无法核实的目标，通过检查后才申请收缩工作集所需的权限。程序不提权，也不清空系统缓存。
 
 ## 资源占用与隐私
 
-整个程序只有一个 [C 源文件](BackMemBoost.c)，仅调用 Windows 系统库。免安装，无服务、驱动、联网代码或遥测。
+[程序代码](BackMemBoost.c)仅调用 Windows 系统库。EXE 内置八种尺寸的[应用图标](docs/BackMemBoost.ico)，适配 Windows 不同显示缩放比例。免安装，无服务、驱动、联网代码或遥测。
 
-| v1.0.0 在 Windows 11 x64 上的测试项 | 实测值 |
+| v1.1.0 在 Windows 11 x64 上的测试项 | 实测值 |
 | --- | ---: |
-| 单文件大小 | 16.5 KiB（16,896 字节） |
-| 空闲私有工作集 | 908 KiB |
-| 含共享页的总工作集 | 约 7.5 MiB |
+| 单文件大小 | 101 KiB（103,424 字节） |
+| 空闲私有工作集 | 1,004 KiB |
+| 含共享页的总工作集 | 约 8.4 MiB |
 
-以上数据来自一台测试电脑，测量时浮窗已贴边收起。实际占用会随系统环境、显示设置和使用状态变化。
+以上数据来自一台测试电脑，测量时浮窗处于展开状态，显示缩放为 100%。实际占用会随系统环境、显示设置和使用状态变化。每次清理结束后都会释放临时进程列表。
 
 <details>
 <summary>本地设置与卸载</summary>
@@ -100,6 +110,15 @@ BackMemBoost 调用 Windows 的 [EmptyWorkingSet](https://learn.microsoft.com/wi
 ```
 
 脚本在仓库根目录生成 `BackMemBoost.exe`，中间文件保存在 `.build\`。构建脚本不下载依赖，运行成品无需 Zig。
+
+### 验证清理策略
+
+构建后可在同一目录运行[集成测试](tests/trim.c)。测试自行创建进程、模拟前台窗口变化，仅对测试进程执行真实清理，分别输出全机可用内存变化、测试进程工作集变化和重新读取内存页的耗时。
+
+```powershell
+zig cc -target x86_64-windows-gnu -std=c11 -Oz -Wall -Wextra -Werror tests/trim.c -luser32 -lgdi32 -ladvapi32 -ldwmapi -lshell32 -o .build/trim.exe
+.\.build\trim.exe
+```
 
 ## 许可证
 

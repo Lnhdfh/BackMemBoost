@@ -13,7 +13,7 @@
 static const WCHAR name[] = L"BackMemBoost";
 static const WCHAR runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const WCHAR settings[] = L"Software\\BackMemBoost";
-enum { REFRESH = 1, RESTORE, STARTUP, QUIT, DRAG };
+enum { REFRESH = 1, RESTORE, STARTUP, QUIT, DRAG, VERIFY };
 enum { FLOATING = -1, GRIP = 8 };
 static int edge = FLOATING;
 static BOOL folded, menuOpen;
@@ -35,19 +35,27 @@ static BOOL logonId(HANDLE process, LUID *id) {
     return ok;
 }
 
-// Only keep the window list and executable paths during a user-requested scan.
+enum { SKIP, IDLE_ONLY, NORMAL_TRIM };
+enum { SAMPLE_MS = 180, MIN_AGE_SEC = 30 };
+
+// The process graph, activity samples and paths live only for the duration of a click.
 typedef struct App {
-    struct App *next;
-    DWORD pid;
-    BOOL visible;
-    HWND main;
+    struct App *next, *parent, *anchor;
+    DWORD pid, ppid;
+    HWND main, tray;
+    BOOL visible, eligible, blocked;
+    BOOL hasWindow, gui, windowless, system, web, sampled;
+    int plan;
+    ULONG64 cycles, transfers;
     FILETIME born;
-    WCHAR path[MAX_PATH];
+    WCHAR *path;
 } App;
 static App *apps;
-static DWORD foreground;
+static HANDLE scanHeap;
+static DWORD foreground, shell;
 static FILETIME scanStart;
 static LUID user;
+static ULONGLONG sampleTime;
 
 static App *findApp(DWORD pid) {
     for (App *a = apps; a; a = a->next)
@@ -55,53 +63,50 @@ static App *findApp(DWORD pid) {
     return NULL;
 }
 
+static BOOL shown(HWND w) {
+    if (!IsWindowVisible(w) || IsIconic(w)) return FALSE;
+    RECT r;
+    DWORD cloak;
+    if (GetWindowRect(w, &r) && IsRectEmpty(&r)) return FALSE;
+    return FAILED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloak, sizeof cloak)) || !cloak;
+}
+
 static BOOL inBackground(HWND w) {
+    if (GetWindow(w, GW_OWNER) || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+        return FALSE;
     if (IsIconic(w)) return TRUE;
-    if (IsWindowVisible(w)) return FALSE;
-    const DWORD frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    return (GetWindowLongW(w, GWL_STYLE) & (frame | WS_CHILD)) == frame;
+    if (IsWindowVisible(w) || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) return FALSE;
+    DWORD style = GetWindowLongW(w, GWL_STYLE);
+    if ((style & WS_CHILD) || !(style & WS_MINIMIZEBOX)) return FALSE;
+    RECT r;
+    if (!GetWindowRect(w, &r) || IsRectEmpty(&r)) return FALSE;
+    const DWORD frame = WS_CAPTION | WS_SYSMENU;
+    if ((style & frame) == frame) return TRUE;
+    // Some tray apps keep a sizable, frameless window instead of a caption.
+    return (style & WS_THICKFRAME) && r.right - r.left >= 120 && r.bottom - r.top >= 60;
+}
+
+static BOOL CALLBACK collect(HWND w, LPARAM recheck) {
+    DWORD pid = ownerPid(w);
+    App *a = findApp(pid);
+    BOOL visible = pid == foreground || shown(w);
+    // Do not use a stale protection list if another app appeared during the scan.
+    if (recheck) return !visible || (a && a->visible);
+    if (!a) return TRUE;
+    a->hasWindow = TRUE;
+    if (visible) a->visible = TRUE;
+    else if (!a->main && inBackground(w)) a->main = w;
+    else if (!a->tray && !IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) {
+        RECT r;
+        if (GetWindowRect(w, &r) && r.right - r.left >= 64 && r.bottom - r.top >= 32)
+            a->tray = w;
+    }
+    return TRUE;
 }
 
 static BOOL created(HANDLE p, FILETIME *time) {
     FILETIME exitTime, kernel, cpu;
     return GetProcessTimes(p, time, &exitTime, &kernel, &cpu);
-}
-
-static BOOL allowed(HANDLE p, DWORD pid) {
-    BOOL critical;
-    LUID id;
-    return pid != foreground && pid != GetCurrentProcessId() && pid != ownerPid(GetShellWindow()) &&
-           IsProcessCritical(p, &critical) && !critical && logonId(p, &id) &&
-           id.LowPart == user.LowPart && id.HighPart == user.HighPart;
-}
-
-static BOOL sameImage(const WCHAR *a, const WCHAR *b) {
-    return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
-}
-
-static BOOL CALLBACK collect(HWND w, LPARAM unused) {
-    (void)unused;
-    DWORD pid = ownerPid(w);
-    BOOL visible = pid == foreground || (IsWindowVisible(w) && !IsIconic(w));
-    if (!pid || (!visible && (!inBackground(w) || GetWindow(w, GW_OWNER) ||
-                              (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)))) return TRUE;
-    App *a = findApp(pid);
-    if (!a) {
-        a = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *a);
-        if (!a) return FALSE;
-        a->next = apps;
-        apps = a;
-        a->pid = pid;
-        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (p) {
-            DWORD size = ARRAYSIZE(a->path);
-            if (!QueryFullProcessImageNameW(p, 0, a->path, &size)) a->path[0] = 0;
-            if (!visible && a->path[0] && allowed(p, pid) && created(p, &a->born)) a->main = w;
-            CloseHandle(p);
-        }
-    }
-    if (visible) a->visible = TRUE;
-    return TRUE;
 }
 
 // PROCESS_MEMORY_COUNTERS_EX2 layout, also usable with older Win32 headers.
@@ -111,77 +116,279 @@ typedef struct {
     ULONG64 sharedCommit;
 } MemoryCounters;
 
-static BOOL trim(DWORD pid, const App *root) {
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!p) return FALSE;
+static BOOL sameImage(const WCHAR *a, const WCHAR *b) {
+    return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+}
+
+static int directoryLength(const WCHAR *path) {
+    int n = lstrlenW(path);
+    while (n && path[n - 1] != L'\\') --n;
+    return n;
+}
+
+static BOOL starts(const WCHAR *path, const WCHAR *prefix, int len) {
+    return CompareStringOrdinal(path, len, prefix, len, TRUE) == CSTR_EQUAL;
+}
+
+static int sizeClass(HANDLE p) {
     MemoryCounters m;
     m.privateWS = 0;
-    FILETIME born, check;
-    BOOL ok = created(p, &born) && CompareFileTime(&born, &scanStart) <= 0 &&
-              GetProcessMemoryInfo(p, (PROCESS_MEMORY_COUNTERS *)&m, sizeof m) &&
-              m.privateWS >= 8u * 1024 * 1024;
-    if (ok && pid == root->pid) {
-        ok = CompareFileTime(&born, &root->born) == 0;
-    } else if (ok) {
-        WCHAR path[MAX_PATH];
-        DWORD size = ARRAYSIZE(path);
-        ok = CompareFileTime(&born, &root->born) >= 0 && allowed(p, pid) &&
-             QueryFullProcessImageNameW(p, 0, path, &size) && sameImage(root->path, path);
-    }
-    CloseHandle(p);
-    if (!ok) return FALSE;
+    if (!GetProcessMemoryInfo(p, (PROCESS_MEMORY_COUNTERS *)&m, sizeof m)) return SKIP;
+    if (m.privateWS >= (8u << 20) || m.base.WorkingSetSize >= (64u << 20)) return NORMAL_TRIM;
+    return m.privateWS >= (2u << 20) || m.base.WorkingSetSize >= (24u << 20) ? IDLE_ONLY : SKIP;
+}
 
-    // Ask for quota rights only after the private working set passes the threshold.
-    p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
-    if (!p) return FALSE;
-    ok = created(p, &check) && CompareFileTime(&born, &check) == 0 &&
-         ownerPid(root->main) == root->pid && inBackground(root->main) &&
-         ownerPid(GetForegroundWindow()) == foreground && EmptyWorkingSet(p);
+static BOOL activity(HANDLE p, ULONG64 *cycles, ULONG64 *transfers) {
+    IO_COUNTERS io;
+    if (!QueryProcessCycleTime(p, cycles) || !GetProcessIoCounters(p, &io)) return FALSE;
+    *transfers = io.ReadOperationCount + io.WriteOperationCount;
+    return TRUE;
+}
+
+static BOOL oldEnough(FILETIME born) {
+    ULARGE_INTEGER t, start;
+    t.LowPart = born.dwLowDateTime;
+    t.HighPart = born.dwHighDateTime;
+    start.LowPart = scanStart.dwLowDateTime;
+    start.HighPart = scanStart.dwHighDateTime;
+    return start.QuadPart >= t.QuadPart + MIN_AGE_SEC * 10000000ULL;
+}
+
+// All activity checks use limited query rights. Unknown targets stay ineligible.
+static BOOL identify(App *a, const WCHAR *windows, int winLen) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a->pid);
+    if (!p) return TRUE;
+    WCHAR path[MAX_PATH];
+    DWORD n = ARRAYSIZE(path);
+    BOOL ok = TRUE;
+    if (created(p, &a->born) && CompareFileTime(&a->born, &scanStart) <= 0 &&
+        QueryFullProcessImageNameW(p, 0, path, &n)) {
+        BOOL critical;
+        LUID id;
+        a->eligible = a->pid != GetCurrentProcessId() && a->pid != shell &&
+            IsProcessCritical(p, &critical) && !critical && logonId(p, &id) &&
+            id.LowPart == user.LowPart && id.HighPart == user.HighPart;
+        if (a->eligible || a->visible) {
+            a->path = HeapAlloc(scanHeap, 0, (n + 1) * sizeof(WCHAR));
+            if (a->path) lstrcpyW(a->path, path);
+            else ok = FALSE;
+        }
+        if (a->eligible) {
+            a->system = (int)n > winLen && path[winLen] == L'\\' && starts(path, windows, winLen);
+            a->web = sameImage(path + directoryLength(path), L"msedgewebview2.exe");
+            a->gui = GetGuiResources(p, GR_USEROBJECTS) != 0;
+            a->windowless = !a->hasWindow && a->gui && GetGuiResources(p, GR_GDIOBJECTS) != 0;
+            a->plan = sizeClass(p);
+            DWORD priority = GetPriorityClass(p);
+            a->sampled = oldEnough(a->born) &&
+                (priority == NORMAL_PRIORITY_CLASS || priority == BELOW_NORMAL_PRIORITY_CLASS ||
+                 priority == IDLE_PRIORITY_CLASS) && activity(p, &a->cycles, &a->transfers);
+        }
+    }
     CloseHandle(p);
     return ok;
 }
 
-static int clean(void) {
-    GetSystemTimePreciseAsFileTime(&scanStart);
-    foreground = ownerPid(GetForegroundWindow());
-    if (!foreground || !logonId(GetCurrentProcess(), &user)) return -1;
-    int done = -1;
-    if (!EnumWindows(collect, 0)) goto finish;
-    App *active = findApp(foreground);
-    if (!active || !active->path[0]) goto finish;
-    done = 0;
-    BOOL candidates = FALSE;
+static App *rootOf(App *a) {
+    while (a->parent) a = a->parent;
+    return a;
+}
+
+static BOOL groupApps(void) {
+    WCHAR windows[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(windows, ARRAYSIZE(windows));
+    if (!n || n >= ARRAYSIZE(windows)) return FALSE;
+    for (App *a = apps; a; a = a->next)
+        if (!identify(a, windows, n)) return FALSE;
+    App *front = findApp(foreground);
+    if (!front || !front->visible || !front->path) return FALSE;
+
+    // Protection spans directories. Permission to trim an app follows narrower rules.
     for (App *a = apps; a; a = a->next) {
-        if (!a->main) continue;
-        // Protect the entire executable, including helpers with their own hidden windows.
-        for (App *v = apps; v; v = v->next)
-            if (v->visible && (v == a || sameImage(a->path, v->path))) {
-                a->main = NULL;
-                break;
-            }
-        if (!a->main) continue;
-        candidates = TRUE;
-        done += trim(a->pid, a);
+        if (!a->ppid || a->pid == shell || (!a->eligible && !a->visible)) continue;
+        App *p = findApp(a->ppid);
+        if (!p || !p->eligible || rootOf(p) == a) continue;
+        if (!a->path) p->blocked = TRUE;
+        else if (CompareFileTime(&a->born, &p->born) >= 0) a->parent = p;
     }
-    // A small or untrimmable parent can still have a large background helper.
-    if (candidates) {
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snapshot != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W item;
-            item.dwSize = sizeof item;
-            if (Process32FirstW(snapshot, &item)) do {
-                App *root = findApp(item.th32ParentProcessID);
-                if (root && root->main && !findApp(item.th32ProcessID))
-                    done += trim(item.th32ProcessID, root);
-            } while (Process32NextW(snapshot, &item));
-            CloseHandle(snapshot);
+    for (App *v = apps; v; v = v->next) {
+        if (v->blocked || v->visible) rootOf(v)->blocked = TRUE;
+        if (v->visible && v->path)
+            for (App *a = apps; a; a = a->next)
+                if (a->path && sameImage(a->path, v->path)) rootOf(a)->blocked = TRUE;
+    }
+    // A shared WebView2 runtime can serve more than one host.
+    for (App *v = apps; v; v = v->next)
+        if (v->web && rootOf(v)->blocked)
+            for (App *a = apps; a; a = a->next)
+                if (a->web && sameImage(v->path, a->path)) a->blocked = TRUE;
+    return TRUE;
+}
+
+static BOOL helperFolder(const WCHAR *dir) {
+    static const WCHAR *const names[] = {
+        L"bin\\", L"helpers\\", L"resources\\", L"cef\\", L"lib\\", L"runtime\\", L"x64\\"
+    };
+    int n = directoryLength(dir);
+    for (UINT i = 0; i < ARRAYSIZE(names); ++i) {
+        int len = lstrlenW(names[i]);
+        if (n == len && starts(dir, names[i], len)) return TRUE;
+    }
+    return FALSE;
+}
+
+// Require an installed runtime and a verified host, not just an executable name.
+static BOOL webRuntime(const WCHAR *path) {
+    static const WCHAR component[] = L"\\EdgeWebView\\Application\\";
+    int len = directoryLength(path) - (int)ARRAYSIZE(component);
+    for (int i = 2; i <= len; ++i)
+        if (path[i] == L'\\' && starts(path + i, component, ARRAYSIZE(component) - 1)) return TRUE;
+    return FALSE;
+}
+
+// Find the window or GUI host that anchors this process.
+static App *selectHost(App *a) {
+    if (!a->eligible || !a->plan || a->blocked || rootOf(a)->blocked) return NULL;
+    if (a->web) {
+        App *browser = a;
+        while (browser->parent && sameImage(browser->path, browser->parent->path))
+            browser = browser->parent;
+        App *host = browser->parent;
+        if (!host || host->web || !host->gui || a->system || !webRuntime(a->path) ||
+            (host->hasWindow && !host->main && !host->tray)) return NULL;
+        a->plan = IDLE_ONLY;
+        return host;
+    }
+    BOOL switched = FALSE;
+    App *fallback = NULL;
+    for (App *p = a; p; p = p->parent) {
+        if (p->main) return p;
+        if (!fallback && !p->system && !p->web && p->gui &&
+            (p->tray || (p->windowless && !p->parent &&
+                         (p->ppid == shell || !p->ppid || !findApp(p->ppid)))))
+            fallback = p;
+        App *parent = p->parent;
+        if (!parent || parent->web) break;
+        if (sameImage(p->path, parent->path)) continue;
+        if (switched) return NULL;
+        if (parent->system || p->system) break;
+        switched = TRUE;
+        int len = directoryLength(parent->path);
+        if (len <= 3 || directoryLength(p->path) < len || !starts(p->path, parent->path, len)) break;
+        if (len != directoryLength(p->path)) {
+            if (!helperFolder(p->path + len)) break;
+            a->plan = IDLE_ONLY;
         }
     }
+    a->plan = IDLE_ONLY;
+    return fallback;
+}
+
+static BOOL sameProcess(HANDLE p, const App *a) {
+    FILETIME time;
+    return created(p, &time) && CompareFileTime(&time, &a->born) == 0;
+}
+
+static BOOL quiet(const App *a) {
+    if (!a->sampled) return FALSE;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a->pid);
+    if (!p) return FALSE;
+    ULONG64 cycles, transfers;
+    BOOL ok = sameProcess(p, a) && activity(p, &cycles, &transfers) &&
+              cycles == a->cycles && transfers == a->transfers;
+    CloseHandle(p);
+    return ok;
+}
+
+static BOOL trim(const App *a) {
+    for (const App *p = a; p; p = p->parent) {
+        if (p->main && (ownerPid(p->main) != p->pid || !inBackground(p->main))) return FALSE;
+        if (a->plan == IDLE_ONLY && !quiet(p)) return FALSE;
+        if (p == a->anchor) break;
+    }
+    if (a->anchor->tray && !a->anchor->main &&
+        (ownerPid(a->anchor->tray) != a->anchor->pid || IsWindowVisible(a->anchor->tray))) return FALSE;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a->pid);
+    if (!p) return FALSE;
+    BOOL ok = sameProcess(p, a) && sizeClass(p) >= a->plan;
+    CloseHandle(p);
+    if (!ok) return FALSE;
+
+    p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, a->pid);
+    if (!p) return FALSE;
+    ok = sameProcess(p, a) && ownerPid(GetForegroundWindow()) == foreground && EmptyWorkingSet(p);
+    CloseHandle(p);
+    return ok;
+}
+
+static BOOL snapshot(void) {
+    DWORD session;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return FALSE;
+    HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (list == INVALID_HANDLE_VALUE) return FALSE;
+    PROCESSENTRY32W item;
+    item.dwSize = sizeof item;
+    BOOL ok = FALSE;
+    if (Process32FirstW(list, &item)) {
+        do {
+            DWORD other;
+            if (!ProcessIdToSessionId(item.th32ProcessID, &other) || other != session) continue;
+            App *a = HeapAlloc(scanHeap, HEAP_ZERO_MEMORY, sizeof *a);
+            if (!a) goto finish;
+            a->next = apps;
+            apps = a;
+            a->pid = item.th32ProcessID;
+            a->ppid = item.th32ParentProcessID;
+        } while (Process32NextW(list, &item));
+        ok = GetLastError() == ERROR_NO_MORE_FILES;
+    }
 finish:
-    while (apps) {
-        App *next = apps->next;
-        HeapFree(GetProcessHeap(), 0, apps);
-        apps = next;
+    CloseHandle(list);
+    return ok;
+}
+
+static void endScan(void) {
+    if (scanHeap) HeapDestroy(scanHeap);
+    scanHeap = NULL;
+    apps = NULL;
+}
+
+// One observation interval for all extra candidates, with no idle polling.
+static int prepare(void) {
+    GetSystemTimePreciseAsFileTime(&scanStart);
+    foreground = ownerPid(GetForegroundWindow());
+    shell = ownerPid(GetShellWindow());
+    if (!foreground || !shell || !logonId(GetCurrentProcess(), &user)) return -1;
+    scanHeap = HeapCreate(HEAP_NO_SERIALIZE, 0, 0);
+    if (!scanHeap) return -1;
+    if (!snapshot() || !EnumWindows(collect, 0) || !groupApps()) {
+        endScan();
+        return -1;
+    }
+    BOOL wait = FALSE;
+    for (App *a = apps; a; a = a->next) {
+        a->anchor = selectHost(a);
+        if (a->anchor && a->plan == IDLE_ONLY) {
+            if (!a->sampled || a->system || !a->anchor->sampled) a->anchor = NULL;
+            else wait = TRUE;
+        }
+    }
+    sampleTime = GetTickCount64();
+    return wait;
+}
+
+// Release the temporary heap only after both system memory readings.
+static int trimCandidates(void) {
+    int done = -1;
+    ULONGLONG elapsed = GetTickCount64() - sampleTime;
+    if (scanHeap && elapsed < 1500 && ownerPid(GetForegroundWindow()) == foreground &&
+        EnumWindows(collect, 1)) {
+        done = 0;
+        for (App *a = apps; a; a = a->next) {
+            if (!a->anchor || (a->plan == IDLE_ONLY && elapsed + 16 < SAMPLE_MS)) continue;
+            if (ownerPid(GetForegroundWindow()) != foreground) break;
+            done += trim(a);
+        }
     }
     return done;
 }
@@ -260,20 +467,30 @@ static void formatDelta(const MEMORYSTATUSEX *before, const MEMORYSTATUSEX *afte
     }
 }
 
-static void onClick(HWND w) {
-    if (reporting) return;
-    reporting = TRUE;
+static void finishClick(HWND w) {
     MEMORYSTATUSEX before, after;
     before.dwLength = after.dwLength = sizeof before;
     accent = WHITE;
     int done;
-    if (!GlobalMemoryStatusEx(&before)) lstrcpyW(label, L"读取失败");
-    else if ((done = clean()) < 0) lstrcpyW(label, L"检查失败");
+    if (!scanHeap) lstrcpyW(label, L"检查失败");
+    else if (!GlobalMemoryStatusEx(&before)) lstrcpyW(label, L"读取失败");
+    else if ((done = trimCandidates()) < 0) lstrcpyW(label, L"检查失败");
     else if (!done) lstrcpyW(label, L"无可清理项");
     else if (!GlobalMemoryStatusEx(&after)) lstrcpyW(label, L"读取失败");
     else formatDelta(&before, &after);
+    endScan();
     InvalidateRect(w, NULL, FALSE);
     if (!SetTimer(w, RESTORE, 3000, NULL)) refresh(w);
+}
+
+static void onClick(HWND w) {
+    if (reporting) return;
+    reporting = TRUE;
+    if (prepare() > 0 && SetTimer(w, VERIFY, SAMPLE_MS, NULL)) {
+        accent = WHITE;
+        lstrcpyW(label, L"检查中…");
+        InvalidateRect(w, NULL, FALSE);
+    } else finishClick(w);
 }
 
 static void paint(HWND w) {
@@ -507,7 +724,10 @@ static LRESULT CALLBACK windowProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_PAINT: paint(w); return 0;
     case WM_TIMER:
-        if (wp == RESTORE) {
+        if (wp == VERIFY) {
+            KillTimer(w, VERIFY);
+            if (scanHeap) finishClick(w);
+        } else if (wp == RESTORE) {
             KillTimer(w, RESTORE);
             refresh(w);
             updateGrip(w, FALSE);
@@ -595,7 +815,7 @@ static LRESULT CALLBACK windowProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         refit(w, FALSE);
         updateGrip(w, FALSE);
         return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: endScan(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
 }

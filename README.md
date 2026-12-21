@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  A <strong>16.5 KiB</strong> floating RAM meter for Windows 11 with one-click working set trimming.<br>
+  A <strong>101 KiB</strong> floating RAM meter for Windows 11 with one-click working set trimming.<br>
   <strong>About 1 MiB of private RAM at idle</strong> · <strong>No admin rights</strong> · <strong>Zero third-party runtime dependencies</strong>
 </p>
 
@@ -28,7 +28,9 @@ BackMemBoost shows how much physical memory your PC is using. **Only a left-clic
 2. Double-click it as a standard user. On first launch, the meter appears near the bottom-right corner of your primary display.
 3. Drag it into place. Minimize the apps you want to include, then click the meter. One click checks **all eligible background apps**.
 
-**Requirements** — Windows 11 x64. Trimming uses a [private working set counter](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2) available in Windows 11 22H2 with the September 2023 cumulative update or later. BackMemBoost skips processes when it cannot read that counter.
+**Upgrading to [v1.1.0](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.0)?** Right-click the widget, choose **退出** (Exit), replace the EXE in the same folder and run it again. Your saved position and sign-in setting carry over.
+
+**Requirements** — Windows 11 x64. Trimming uses a [private working set counter](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2) available in Windows 11 22H2 with the September 2023 cumulative update or later. BackMemBoost skips a process if it cannot read its memory counters.
 
 The release is a single unsigned executable. To check your download, run the following command in PowerShell and compare the hash with the entry in [SHA256SUMS.txt](https://github.com/Lnhdfh/BackMemBoost/releases/latest/download/SHA256SUMS.txt) for the same release.
 
@@ -38,11 +40,11 @@ Get-FileHash .\BackMemBoost.exe -Algorithm SHA256
 
 ## Using the widget
 
-The menu and status messages in v1.0.0 are in Simplified Chinese.
+The menu and status messages are in Simplified Chinese.
 
 | Action | What happens |
 | --- | --- |
-| Left-click | Trim eligible background processes once. Further clicks are ignored while the result is displayed. |
+| Left-click | Trim eligible background processes once. Further clicks are ignored during the check and for three seconds after it finishes. |
 | Drag | Move the widget across displays. It stays clear of the taskbar and remembers its position. |
 | Drop near an edge | The widget docks and collapses to a thin grip when the pointer leaves. Hover to expand. Drag away to undock. |
 | Right-click → **开机自启** | Toggle launch at sign-in for the current user. Off by default. |
@@ -59,6 +61,7 @@ At 100% scaling, dropping the widget within 8 pixels of a work area edge leaves 
 | `−256.0 MiB` | The system was using 256 MiB less RAM after the trim. |
 | `+32.0 MiB` | The system was using 32 MiB more RAM after the trim. |
 | `0 KiB` | No net change was measured. |
+| `检查中…` | Checking activity before including additional processes. |
 | `无可清理项` | No process was successfully trimmed. |
 | `检查失败` / `读取失败` | The process check or memory reading failed. |
 
@@ -68,21 +71,28 @@ BackMemBoost samples [physical memory](https://learn.microsoft.com/windows/win32
 
 BackMemBoost asks Windows to [trim the working set](https://learn.microsoft.com/windows/win32/api/psapi/nf-psapi-emptyworkingset) of eligible processes. Apps keep running. They may briefly slow down when they next need those pages, and memory use can rise again.
 
-- **Background apps only.** Candidates include minimized apps in your sign-in session and some apps hidden in the system tray. A foreground or visible, unminimized window protects other instances running from the same executable path.
-- **8 MiB minimum per process.** The main process and its direct children running the same executable are assessed independently. A small parent can have a large child that qualifies.
-- **Limited permissions.** The widget skips itself, the desktop shell, critical processes and targets it cannot verify. It checks process identity and foreground state again before trimming. It never requests elevation or clears system-wide caches.
+| Selection rule | Private working set | Total working set |
+| --- | ---: | ---: |
+| Minimized apps, recognized tray windows and their usual helpers | ≥ 8 MiB | ≥ 64 MiB |
+| Additional candidates that pass an idle check | ≥ 2 MiB | ≥ 24 MiB |
+
+Each process must meet **either** size threshold in its row. A small parent can have a large child that qualifies. The total includes shared pages, so the widget measures the actual system-wide change.
+
+The extra check covers smaller processes, hidden tool windows, some windowless GUI apps, helpers in known subfolders such as `bin` and `resources`, and WebView2 processes with a verified background host. For these candidates, BackMemBoost requires a process age of at least 30 seconds and normal or lower priority. It checks [CPU cycles](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) and [read and write counts](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters) twice, about 180 ms apart. Activity in the candidate or its checked host chain rules it out. This brief sample can miss intermittent work. All candidates share one interval, triggered only by a click.
+
+Each scan checks creation times and sign-in identity. Foreground and visible, unminimized windows protect related processes across directories and other instances of the same executable. A foreground switch stops the scan. BackMemBoost skips itself, the desktop shell, critical processes and targets it cannot verify. It requests permission to trim only after the checks and never clears system-wide caches.
 
 ## Footprint and privacy
 
-The entire application is one [C source file](BackMemBoost.c) that calls Windows system libraries. There is no installer, service, driver, network access or telemetry.
+The [C application](BackMemBoost.c) calls only Windows system libraries. The executable includes an [icon](docs/BackMemBoost.ico) in eight sizes for Windows display scaling. There is no installer, service, driver, network access or telemetry.
 
-| v1.0.0 on Windows 11 x64 | Measured size |
+| v1.1.0 on Windows 11 x64 | Measured size |
 | --- | ---: |
-| Portable executable | 16.5 KiB (16,896 bytes) |
-| Idle private working set | 908 KiB |
-| Total working set including shared pages | About 7.5 MiB |
+| Portable executable | 101 KiB (103,424 bytes) |
+| Idle private working set | 1,004 KiB |
+| Total working set including shared pages | About 8.4 MiB |
 
-These are observations from one machine with the widget docked and collapsed. Memory use varies with Windows, display settings and activity.
+These measurements come from one machine with the widget expanded at 100% scaling. Memory use varies with Windows, display settings and activity. The temporary process list is discarded after each click.
 
 <details>
 <summary>Local settings and removal</summary>
@@ -102,6 +112,15 @@ Extract [Zig 0.14.1 for Windows x64](https://ziglang.org/download/0.14.1/zig-x86
 ```
 
 The script writes `BackMemBoost.exe` in the repository root and intermediate files in `.build\`. It downloads nothing. Zig is only needed to build the executable.
+
+### Test process selection
+
+After building, run the [integration test](tests/trim.c) on Windows from the same directory. It creates its own workers, simulates foreground changes and limits all real trims to those workers. It reports the system-wide change, the workers' memory use and the time to read their pages again.
+
+```powershell
+zig cc -target x86_64-windows-gnu -std=c11 -Oz -Wall -Wextra -Werror tests/trim.c -luser32 -lgdi32 -ladvapi32 -ldwmapi -lshell32 -o .build/trim.exe
+.\.build\trim.exe
+```
 
 ## License
 
