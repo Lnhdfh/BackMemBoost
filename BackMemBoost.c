@@ -50,7 +50,7 @@ typedef struct App {
     BOOL visible, eligible, blocked;
     BOOL system, web, sampled;
     int plan;
-    ULONG64 cycles, transfers;
+    ULONG64 sampledAt, cycles, transfers;
     FILETIME born;
     WCHAR *path;
 } App;
@@ -60,7 +60,6 @@ static DWORD foreground, shell;
 static FILETIME scanStart;
 static LUID user;
 static ULONGLONG sampleTime;
-static ULONG64 sampleCycles;
 
 static App *findApp(DWORD pid) {
     for (App *a = apps; a; a = a->next)
@@ -197,6 +196,7 @@ static BOOL identify(App *a, const WCHAR *windows, int winLen) {
             a->system = (int)n > winLen && path[winLen] == L'\\' && starts(path, windows, winLen);
             a->web = sameImage(path + directoryLength(path), L"msedgewebview2.exe");
             a->plan = sizeClass(p);
+            a->sampledAt = __rdtsc();
             DWORD priority = GetPriorityClass(p);
             a->sampled = oldEnough(a->born) &&
                 (priority == NORMAL_PRIORITY_CLASS || priority == BELOW_NORMAL_PRIORITY_CLASS ||
@@ -274,7 +274,7 @@ static BOOL sameProcess(HANDLE p, const App *a) {
 static BOOL quiet(HANDLE p, const App *a) {
     ULONG64 cycles, transfers;
     return a->sampled && activity(p, &cycles, &transfers) &&
-           cycles - a->cycles <= (__rdtsc() - sampleCycles) >> IDLE_CPU_SHIFT &&
+           cycles - a->cycles <= (__rdtsc() - a->sampledAt) >> IDLE_CPU_SHIFT &&
            transfers - a->transfers <= IDLE_TRANSFERS;
 }
 
@@ -347,7 +347,6 @@ static int prepare(void) {
         }
     }
     sampleTime = GetTickCount64();
-    sampleCycles = __rdtsc();
     return wait;
 }
 

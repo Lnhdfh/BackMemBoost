@@ -211,10 +211,16 @@ static void checkPolicy(void) {
     ULONG64 cycles = idle->cycles, transfers = idle->transfers;
     Sleep(SAMPLE_MS);
     CHECK(quiet(p, idle));
+    ULONG64 sampledAt = idle->sampledAt;
+    idle->cycles = cycles - ((1ull << 32) >> (IDLE_CPU_SHIFT + 1));
+    idle->sampledAt = sampledAt - (1ull << 32);
+    CHECK(quiet(p, idle));
+    idle->sampledAt = sampledAt;
+    idle->cycles = cycles;
     idle->transfers = transfers - IDLE_TRANSFERS - 1;
     CHECK(!quiet(p, idle));
     idle->transfers = transfers;
-    idle->cycles = cycles - ((__rdtsc() - sampleCycles) >> (IDLE_CPU_SHIFT - 2));
+    idle->cycles = cycles - ((__rdtsc() - idle->sampledAt) >> (IDLE_CPU_SHIFT - 2));
     CHECK(!quiet(p, idle));
     CloseHandle(p);
     endScan();
