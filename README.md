@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  A <strong>101 KiB</strong> floating RAM meter for Windows 11 with one-click working set trimming.<br>
+  A <strong>99.5 KiB</strong> floating RAM meter for Windows 11 with one-click working set trimming.<br>
   <strong>About 1 MiB of private RAM at idle</strong> · <strong>No admin rights</strong> · <strong>Zero third-party runtime dependencies</strong>
 </p>
 
@@ -28,7 +28,7 @@ BackMemBoost shows how much physical memory your PC is using. **Only a left-clic
 2. Double-click it as a standard user. On first launch, the meter appears near the bottom-right corner of your primary display.
 3. Drag it into place. Minimize the apps you want to include, then click the meter. One click checks **all eligible background apps**.
 
-**Upgrading to [v1.1.0](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.0)?** Right-click the widget, choose **退出** (Exit), replace the EXE in the same folder and run it again. Your saved position and sign-in setting carry over.
+**Upgrading to [v1.1.1](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.1)?** Right-click the widget, choose **退出** (Exit), replace the EXE in the same folder and run it again. Your saved position and sign-in setting carry over.
 
 **Requirements** — Windows 11 x64. Trimming uses a [private working set counter](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2) available in Windows 11 22H2 with the September 2023 cumulative update or later. BackMemBoost skips a process if it cannot read its memory counters.
 
@@ -86,13 +86,13 @@ Each scan checks creation times and sign-in identity. Foreground and visible, un
 
 The [C application](BackMemBoost.c) calls only Windows system libraries. The executable includes an [icon](docs/BackMemBoost.ico) in eight sizes for Windows display scaling. There is no installer, service, driver, network access or telemetry.
 
-| v1.1.0 on Windows 11 x64 | Measured size |
+| v1.1.1 on Windows Server 2022 x64 | Measured size |
 | --- | ---: |
-| Portable executable | 101 KiB (103,424 bytes) |
-| Idle private working set | 1,004 KiB |
-| Total working set including shared pages | About 8.4 MiB |
+| Portable executable | 99.5 KiB (101,888 bytes) |
+| Idle private working set | 148–156 KiB |
+| Total working set including shared pages | 404–424 KiB |
 
-These measurements come from one machine with the widget expanded at 100% scaling. Memory use varies with Windows, display settings and activity. The temporary process list is discarded after each click. The widget also trims its own working set after startup and when a result clears.
+These measurements come from one machine with the widget expanded and idle, after it had trimmed its own working set. Usage rises while you interact with it. Memory use varies with Windows, display settings and activity. The temporary process list is discarded after each click. The widget also trims its own working set after startup and when a result clears.
 
 <details>
 <summary>Local settings and removal</summary>
