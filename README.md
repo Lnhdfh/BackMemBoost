@@ -73,14 +73,14 @@ BackMemBoost asks Windows to [trim the working set](https://learn.microsoft.com/
 
 | Selection rule | Private working set | Total working set |
 | --- | ---: | ---: |
-| Minimized apps, recognized tray windows and their usual helpers | ≥ 8 MiB | ≥ 64 MiB |
+| Minimized apps, recognized tray windows and helpers in the same folder | ≥ 8 MiB | ≥ 64 MiB |
 | Additional candidates that pass an idle check | ≥ 2 MiB | ≥ 24 MiB |
 
 Each process must meet **either** size threshold in its row. A small parent can have a large child that qualifies. The total includes shared pages, so the widget measures the actual system-wide change.
 
-The extra check covers smaller processes, hidden tool windows, some windowless GUI apps, helpers in known subfolders such as `bin` and `resources`, and WebView2 processes with a verified background host. For these candidates, BackMemBoost requires a process age of at least 30 seconds and normal or lower priority. It checks [CPU cycles](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) and [read and write counts](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters) twice, about 180 ms apart. Activity in the candidate or its checked host chain rules it out. This brief sample can miss intermittent work. All candidates share one interval, triggered only by a click.
+The extra check covers every other background process without a visible window, including smaller processes, windowless helpers, suspended UWP apps, WebView2 processes and background components that ship with Windows. For these candidates, BackMemBoost requires a process age of at least 30 seconds and normal or lower priority. It checks [CPU cycles](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) and [read and write counts](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters) twice, about 180 ms apart. A candidate that uses more than about 0.4% of one core or makes more than four transfers is skipped. This brief sample can miss intermittent work. All candidates share one interval, triggered only by a click.
 
-Each scan checks creation times and sign-in identity. Foreground and visible, unminimized windows protect related processes across directories and other instances of the same executable. A foreground switch stops the scan. BackMemBoost skips itself, the desktop shell, critical processes and targets it cannot verify. It requests permission to trim only after the checks and never clears system-wide caches.
+Each scan checks creation times and sign-in identity. Foreground and visible, unminimized windows protect related processes across directories, other instances of the same executable and processes embedded in those windows. A foreground switch stops the scan. BackMemBoost skips itself, the desktop shell, Windows input methods, critical processes and targets it cannot verify. It requests permission to trim only after the checks and never clears system-wide caches.
 
 ## Footprint and privacy
 
@@ -92,7 +92,7 @@ The [C application](BackMemBoost.c) calls only Windows system libraries. The exe
 | Idle private working set | 1,004 KiB |
 | Total working set including shared pages | About 8.4 MiB |
 
-These measurements come from one machine with the widget expanded at 100% scaling. Memory use varies with Windows, display settings and activity. The temporary process list is discarded after each click.
+These measurements come from one machine with the widget expanded at 100% scaling. Memory use varies with Windows, display settings and activity. The temporary process list is discarded after each click. The widget also trims its own working set after startup and when a result clears.
 
 <details>
 <summary>Local settings and removal</summary>
