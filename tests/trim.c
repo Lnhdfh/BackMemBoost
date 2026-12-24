@@ -38,7 +38,7 @@ typedef struct {
 } Fixture;
 static Fixture *fixture;
 static int phase, hits[3][COUNT];
-static BOOL changeWindows, appeared, newborn, switched;
+static BOOL changeWindows, appeared, newborn, switched, embedded, embedding;
 static BOOL buttonTest;
 static int selections;
 
@@ -79,6 +79,15 @@ static BOOL fixtureWindows(WNDENUMPROC callback, LPARAM arg) {
     return TRUE;
 }
 
+// Expose an existing process inside the foreground window, not as a top-level window.
+static BOOL fixtureChildren(HWND w, WNDENUMPROC callback, LPARAM arg) {
+    if (!embedded || w != fixture->window[FRONT]) return FALSE;
+    embedding = TRUE;
+    BOOL ok = callback(fixture->window[MAPPED], arg);
+    embedding = FALSE;
+    return ok;
+}
+
 static BOOL fixtureTrim(HANDLE p) {
     int i = workerIndex(GetProcessId(p));
     CHECK(i >= 0 && !changeWindows);
@@ -100,8 +109,9 @@ static BOOL fixtureTrim(HANDLE p) {
 #define OpenProcess fixtureOpen
 #define GetSystemTimePreciseAsFileTime fixtureTime
 #define EnumWindows fixtureWindows
+#define EnumChildWindows fixtureChildren
 #define GetForegroundWindow() (fixture->window[phase == 0 || switched ? HELPER : FRONT])
-#define IsWindowVisible(w) ((w) == fixture->window[FRONT] || \
+#define IsWindowVisible(w) (embedding || (w) == fixture->window[FRONT] || \
     ((phase < 2 || appeared) && (w) == fixture->window[HELPER]) || \
     (phase < 2 && ((w) == fixture->window[MAPPED] || (w) == fixture->window[TRAY] || \
                    (w) == fixture->window[BUSY])))
@@ -184,6 +194,15 @@ static void checkPolicy(void) {
     endScan();
     CHECK(!scanHeap && !apps);
     switched = FALSE;
+    CHECK(prepare() == 1);
+    embedded = TRUE;
+    CHECK(trimCandidates() == -1);
+    endScan();
+    CHECK(prepare() == 1);
+    App *viewer = findApp(fixture->pid[MAPPED]);
+    CHECK(viewer && viewer->visible && !viewer->anchor);
+    endScan();
+    embedded = FALSE;
     CHECK(prepare() == 1);
     App *idle = findApp(fixture->pid[TRAY]);
     CHECK(idle && idle->anchor == idle && idle->sampled);

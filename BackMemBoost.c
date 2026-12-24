@@ -92,11 +92,12 @@ static BOOL inBackground(HWND w) {
 }
 
 // A visible frame can host another process, as UWP and some WebView2 windows do.
+static BOOL revealed;
 static BOOL CALLBACK collectChild(HWND w, LPARAM parentPid) {
     DWORD pid = ownerPid(w);
     if (pid == (DWORD)parentPid || !IsWindowVisible(w)) return TRUE;
     App *a = findApp(pid);
-    if (a) a->visible = TRUE;
+    if (a && !a->visible) a->visible = revealed = TRUE;
     return TRUE;
 }
 
@@ -105,11 +106,11 @@ static BOOL CALLBACK collect(HWND w, LPARAM recheck) {
     App *a = findApp(pid);
     BOOL visible = pid == foreground || shown(w);
     // Do not use a stale protection list if another app appeared during the scan.
-    if (recheck) return !visible || (a && a->visible);
+    if (recheck && visible && !(a && a->visible)) return FALSE;
     if (visible) {
         if (a) a->visible = TRUE;
         EnumChildWindows(w, collectChild, pid);
-    } else if (a && !a->main && inBackground(w)) a->main = w;
+    } else if (!recheck && a && !a->main && inBackground(w)) a->main = w;
     return TRUE;
 }
 
@@ -354,8 +355,9 @@ static int prepare(void) {
 static int trimCandidates(void) {
     int done = -1;
     ULONGLONG elapsed = GetTickCount64() - sampleTime;
+    revealed = FALSE;
     if (scanHeap && elapsed < 1500 && ownerPid(GetForegroundWindow()) == foreground &&
-        EnumWindows(collect, 1)) {
+        EnumWindows(collect, 1) && !revealed) {
         done = 0;
         for (App *a = apps; a; a = a->next) {
             if (!a->anchor || (a->plan == IDLE_ONLY && elapsed + 16 < SAMPLE_MS)) continue;
