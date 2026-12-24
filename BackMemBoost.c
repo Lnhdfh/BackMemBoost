@@ -9,6 +9,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <stdlib.h>
+#include <x86intrin.h>
 
 static const WCHAR name[] = L"BackMemBoost";
 static const WCHAR runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -37,14 +38,17 @@ static BOOL logonId(HANDLE process, LUID *id) {
 
 enum { SKIP, IDLE_ONLY, NORMAL_TRIM };
 enum { SAMPLE_MS = 180, MIN_AGE_SEC = 30 };
+// Idle Electron and WebView2 processes still wake briefly for timers and IPC.
+// Allow about 0.4% of one core and a few transfers per sample.
+enum { IDLE_CPU_SHIFT = 8, IDLE_TRANSFERS = 4 };
 
 // The process graph, activity samples and paths live only for the duration of a click.
 typedef struct App {
     struct App *next, *parent, *anchor;
     DWORD pid, ppid;
-    HWND main, tray;
+    HWND main;
     BOOL visible, eligible, blocked;
-    BOOL hasWindow, gui, windowless, system, web, sampled;
+    BOOL system, web, sampled;
     int plan;
     ULONG64 cycles, transfers;
     FILETIME born;
@@ -56,6 +60,7 @@ static DWORD foreground, shell;
 static FILETIME scanStart;
 static LUID user;
 static ULONGLONG sampleTime;
+static ULONG64 sampleCycles;
 
 static App *findApp(DWORD pid) {
     for (App *a = apps; a; a = a->next)
@@ -86,21 +91,25 @@ static BOOL inBackground(HWND w) {
     return (style & WS_THICKFRAME) && r.right - r.left >= 120 && r.bottom - r.top >= 60;
 }
 
+// A visible frame can host another process, as UWP and some WebView2 windows do.
+static BOOL CALLBACK collectChild(HWND w, LPARAM parentPid) {
+    DWORD pid = ownerPid(w);
+    if (pid == (DWORD)parentPid || !IsWindowVisible(w)) return TRUE;
+    App *a = findApp(pid);
+    if (a) a->visible = TRUE;
+    return TRUE;
+}
+
 static BOOL CALLBACK collect(HWND w, LPARAM recheck) {
     DWORD pid = ownerPid(w);
     App *a = findApp(pid);
     BOOL visible = pid == foreground || shown(w);
     // Do not use a stale protection list if another app appeared during the scan.
     if (recheck) return !visible || (a && a->visible);
-    if (!a) return TRUE;
-    a->hasWindow = TRUE;
-    if (visible) a->visible = TRUE;
-    else if (!a->main && inBackground(w)) a->main = w;
-    else if (!a->tray && !IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) {
-        RECT r;
-        if (GetWindowRect(w, &r) && r.right - r.left >= 64 && r.bottom - r.top >= 32)
-            a->tray = w;
-    }
+    if (visible) {
+        if (a) a->visible = TRUE;
+        EnumChildWindows(w, collectChild, pid);
+    } else if (a && !a->main && inBackground(w)) a->main = w;
     return TRUE;
 }
 
@@ -145,6 +154,15 @@ static BOOL activity(HANDLE p, ULONG64 *cycles, ULONG64 *transfers) {
     return TRUE;
 }
 
+// Trimming an input method can delay the next keystroke.
+static BOOL inputMethod(const WCHAR *path, const WCHAR *windows, int winLen) {
+    static const WCHAR folder[] = L"\\System32\\InputMethod\\";
+    const WCHAR *file = path + directoryLength(path);
+    return sameImage(file, L"TextInputHost.exe") || sameImage(file, L"ctfmon.exe") ||
+           (starts(path, windows, winLen) &&
+            starts(path + winLen, folder, ARRAYSIZE(folder) - 1));
+}
+
 static BOOL oldEnough(FILETIME born) {
     ULARGE_INTEGER t, start;
     t.LowPart = born.dwLowDateTime;
@@ -167,7 +185,8 @@ static BOOL identify(App *a, const WCHAR *windows, int winLen) {
         LUID id;
         a->eligible = a->pid != GetCurrentProcessId() && a->pid != shell &&
             IsProcessCritical(p, &critical) && !critical && logonId(p, &id) &&
-            id.LowPart == user.LowPart && id.HighPart == user.HighPart;
+            id.LowPart == user.LowPart && id.HighPart == user.HighPart &&
+            !inputMethod(path, windows, winLen);
         if (a->eligible || a->visible) {
             a->path = HeapAlloc(scanHeap, 0, (n + 1) * sizeof(WCHAR));
             if (a->path) lstrcpyW(a->path, path);
@@ -176,8 +195,6 @@ static BOOL identify(App *a, const WCHAR *windows, int winLen) {
         if (a->eligible) {
             a->system = (int)n > winLen && path[winLen] == L'\\' && starts(path, windows, winLen);
             a->web = sameImage(path + directoryLength(path), L"msedgewebview2.exe");
-            a->gui = GetGuiResources(p, GR_USEROBJECTS) != 0;
-            a->windowless = !a->hasWindow && a->gui && GetGuiResources(p, GR_GDIOBJECTS) != 0;
             a->plan = sizeClass(p);
             DWORD priority = GetPriorityClass(p);
             a->sampled = oldEnough(a->born) &&
@@ -207,7 +224,13 @@ static BOOL groupApps(void) {
     for (App *a = apps; a; a = a->next) {
         if (!a->ppid || a->pid == shell || (!a->eligible && !a->visible)) continue;
         App *p = findApp(a->ppid);
-        if (!p || !p->eligible || rootOf(p) == a) continue;
+        if (!p) continue;
+        if (!p->eligible) {
+            // An elevated app cannot be trimmed, but its visible window protects its helpers.
+            if (p->visible && p->pid != shell) a->blocked = TRUE;
+            continue;
+        }
+        if (rootOf(p) == a) continue;
         if (!a->path) p->blocked = TRUE;
         else if (CompareFileTime(&a->born, &p->born) >= 0) a->parent = p;
     }
@@ -225,63 +248,21 @@ static BOOL groupApps(void) {
     return TRUE;
 }
 
-static BOOL helperFolder(const WCHAR *dir) {
-    static const WCHAR *const names[] = {
-        L"bin\\", L"helpers\\", L"resources\\", L"cef\\", L"lib\\", L"runtime\\", L"x64\\"
-    };
-    int n = directoryLength(dir);
-    for (UINT i = 0; i < ARRAYSIZE(names); ++i) {
-        int len = lstrlenW(names[i]);
-        if (n == len && starts(dir, names[i], len)) return TRUE;
-    }
-    return FALSE;
-}
-
-// Require an installed runtime and a verified host, not just an executable name.
-static BOOL webRuntime(const WCHAR *path) {
-    static const WCHAR component[] = L"\\EdgeWebView\\Application\\";
-    int len = directoryLength(path) - (int)ARRAYSIZE(component);
-    for (int i = 2; i <= len; ++i)
-        if (path[i] == L'\\' && starts(path + i, component, ARRAYSIZE(component) - 1)) return TRUE;
-    return FALSE;
-}
-
-// Find the window or GUI host that anchors this process.
+// Find the background window that anchors this process. Without one, require an idle check.
 static App *selectHost(App *a) {
     if (!a->eligible || !a->plan || a->blocked || rootOf(a)->blocked) return NULL;
-    if (a->web) {
-        App *browser = a;
-        while (browser->parent && sameImage(browser->path, browser->parent->path))
-            browser = browser->parent;
-        App *host = browser->parent;
-        if (!host || host->web || !host->gui || a->system || !webRuntime(a->path) ||
-            (host->hasWindow && !host->main && !host->tray)) return NULL;
-        a->plan = IDLE_ONLY;
-        return host;
-    }
     BOOL switched = FALSE;
-    App *fallback = NULL;
-    for (App *p = a; p; p = p->parent) {
+    for (App *p = a; p && !p->web; p = p->parent) {
         if (p->main) return p;
-        if (!fallback && !p->system && !p->web && p->gui &&
-            (p->tray || (p->windowless && !p->parent &&
-                         (p->ppid == shell || !p->ppid || !findApp(p->ppid)))))
-            fallback = p;
         App *parent = p->parent;
-        if (!parent || parent->web) break;
-        if (sameImage(p->path, parent->path)) continue;
-        if (switched) return NULL;
-        if (parent->system || p->system) break;
-        switched = TRUE;
+        if (!parent || sameImage(p->path, parent->path)) continue;
         int len = directoryLength(parent->path);
-        if (len <= 3 || directoryLength(p->path) < len || !starts(p->path, parent->path, len)) break;
-        if (len != directoryLength(p->path)) {
-            if (!helperFolder(p->path + len)) break;
-            a->plan = IDLE_ONLY;
-        }
+        if (switched || parent->system || p->system || len <= 3 ||
+            directoryLength(p->path) != len || !starts(p->path, parent->path, len)) break;
+        switched = TRUE;
     }
     a->plan = IDLE_ONLY;
-    return fallback;
+    return a;
 }
 
 static BOOL sameProcess(HANDLE p, const App *a) {
@@ -289,28 +270,19 @@ static BOOL sameProcess(HANDLE p, const App *a) {
     return created(p, &time) && CompareFileTime(&time, &a->born) == 0;
 }
 
-static BOOL quiet(const App *a) {
-    if (!a->sampled) return FALSE;
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a->pid);
-    if (!p) return FALSE;
+static BOOL quiet(HANDLE p, const App *a) {
     ULONG64 cycles, transfers;
-    BOOL ok = sameProcess(p, a) && activity(p, &cycles, &transfers) &&
-              cycles == a->cycles && transfers == a->transfers;
-    CloseHandle(p);
-    return ok;
+    return a->sampled && activity(p, &cycles, &transfers) &&
+           cycles - a->cycles <= (__rdtsc() - sampleCycles) >> IDLE_CPU_SHIFT &&
+           transfers - a->transfers <= IDLE_TRANSFERS;
 }
 
 static BOOL trim(const App *a) {
-    for (const App *p = a; p; p = p->parent) {
-        if (p->main && (ownerPid(p->main) != p->pid || !inBackground(p->main))) return FALSE;
-        if (a->plan == IDLE_ONLY && !quiet(p)) return FALSE;
-        if (p == a->anchor) break;
-    }
-    if (a->anchor->tray && !a->anchor->main &&
-        (ownerPid(a->anchor->tray) != a->anchor->pid || IsWindowVisible(a->anchor->tray))) return FALSE;
+    const App *host = a->anchor;
+    if (host->main && (ownerPid(host->main) != host->pid || !inBackground(host->main))) return FALSE;
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, a->pid);
     if (!p) return FALSE;
-    BOOL ok = sameProcess(p, a) && sizeClass(p) >= a->plan;
+    BOOL ok = sameProcess(p, a) && (a->plan != IDLE_ONLY || quiet(p, a)) && sizeClass(p) >= a->plan;
     CloseHandle(p);
     if (!ok) return FALSE;
 
@@ -369,11 +341,12 @@ static int prepare(void) {
     for (App *a = apps; a; a = a->next) {
         a->anchor = selectHost(a);
         if (a->anchor && a->plan == IDLE_ONLY) {
-            if (!a->sampled || a->system || !a->anchor->sampled) a->anchor = NULL;
+            if (!a->sampled) a->anchor = NULL;
             else wait = TRUE;
         }
     }
     sampleTime = GetTickCount64();
+    sampleCycles = __rdtsc();
     return wait;
 }
 
@@ -435,17 +408,24 @@ static BOOL reporting;
 #define GOLD RGB(255, 194, 104)
 #define WHITE RGB(245, 247, 251)
 
+// Startup, scans and result text leave pages that idle ticks never touch.
+static void trimSelf(void) {
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
 static void refresh(HWND w) {
     MEMORYSTATUSEX m;
     m.dwLength = sizeof m;
     DWORD value = GlobalMemoryStatusEx(&m) ? m.dwMemoryLoad : 101;
     if (!reporting && value == load && label[0]) return;
+    COLORREF previous = accent;
     reporting = FALSE;
     load = value;
     accent = load < 80 ? MINT : load < 90 ? GOLD : RGB(255, 125, 128);
     if (load <= 100) wsprintfW(label, L"%lu%%", load);
     else lstrcpyW(label, L"—");
-    InvalidateRect(w, NULL, FALSE);
+    // The collapsed grip shows only the accent color.
+    if (!folded || accent != previous) InvalidateRect(w, NULL, FALSE);
 }
 
 static void formatDelta(const MEMORYSTATUSEX *before, const MEMORYSTATUSEX *after) {
@@ -731,6 +711,8 @@ static LRESULT CALLBACK windowProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(w, RESTORE);
             refresh(w);
             updateGrip(w, FALSE);
+            UpdateWindow(w);
+            trimSelf();
         } else if (wp == REFRESH) syncVisibility(w);
         else if (wp == DRAG && GetCapture() == w) {
             // A non-activating window can miss mouse messages outside its bounds.
@@ -837,12 +819,14 @@ void WINAPI entry(void) {
     // Create on the destination monitor so the first frame uses its DPI.
     HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
         name, name, WS_POPUP, area.left, area.top, 1, 1, NULL, NULL, wc.hInstance, NULL);
-    if (!w || !SetTimer(w, REFRESH, 2000, NULL)) ExitProcess(1);
+    if (!w || !SetCoalescableTimer(w, REFRESH, 2000, NULL, 500)) ExitProcess(1);
     DWORD corners = DWMWCP_ROUND, border = RGB(64, 77, 92);
     DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
     DwmSetWindowAttribute(w, DWMWA_BORDER_COLOR, &border, sizeof border);
     restorePosition(w, area, saved ? &p : NULL);
     syncVisibility(w);
+    UpdateWindow(w);
+    trimSelf();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) DispatchMessageW(&msg);
     CloseHandle(instance);

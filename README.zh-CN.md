@@ -71,14 +71,14 @@ BackMemBoost 调用 Windows 的 [EmptyWorkingSet](https://learn.microsoft.com/wi
 
 | 筛选范围 | 私有工作集 | 总工作集 |
 | --- | ---: | ---: |
-| 已最小化的应用、可识别的托盘主窗口及其常规助手 | ≥ 8 MiB | ≥ 64 MiB |
+| 已最小化的应用、可识别的托盘主窗口及其同目录助手 | ≥ 8 MiB | ≥ 64 MiB |
 | 通过额外空闲检查的进程 | ≥ 2 MiB | ≥ 24 MiB |
 
 每个进程独立判断，达到所在行的**任一门槛**即可。主进程占用小也不会阻止符合条件的子进程参与清理。总工作集含共享内存页，浮窗始终显示全机实际变化。
 
-额外检查覆盖小型进程、隐藏的工具窗口、部分无主窗口的图形应用、位于 `bin` 或 `resources` 等常见子目录的助手，以及能核实后台宿主的 WebView2 进程。新增对象须已运行至少 30 秒，优先级不高于普通。程序间隔约 180 毫秒读取两次 [CPU 周期](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime)和[读写次数](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters)。目标或受检查的宿主进程链有活动时会跳过该目标。短时采样可能漏掉间歇性任务。所有候选共用一次观察期，仅在单击后执行。
+额外检查覆盖其余没有可见窗口的后台进程，包括小型进程、无窗口助手、已挂起的 UWP 应用、WebView2 进程和 Windows 自带的后台组件。新增对象须已运行至少 30 秒，优先级不高于普通。程序间隔约 180 毫秒读取两次 [CPU 周期](https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime)和[读写次数](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getprocessiocounters)，仅允许约 0.4% 的单核 CPU 时间和最多 4 次读写，超出即跳过该进程。短时采样可能漏掉间歇性任务。所有候选共用一次观察期，仅在单击后执行。
 
-每次扫描都核对进程创建时间和登录会话。前台窗口及可见且未最小化的窗口会保护跨目录的关联进程和同一路径的其他 EXE 实例。前台进程变化时停止清理。程序跳过浮窗自身、桌面外壳、系统关键进程和无法核实的目标，通过检查后才申请收缩工作集所需的权限。程序不提权，也不清空系统缓存。
+每次扫描都核对进程创建时间和登录会话。前台窗口及可见且未最小化的窗口会保护跨目录的关联进程、同一路径的其他 EXE 实例和嵌入窗口内的其他进程。前台进程变化时停止清理。程序跳过浮窗自身、桌面外壳、Windows 输入法、系统关键进程和无法核实的目标，通过检查后才申请收缩工作集所需的权限。程序不提权，也不清空系统缓存。
 
 ## 资源占用与隐私
 
@@ -90,7 +90,7 @@ BackMemBoost 调用 Windows 的 [EmptyWorkingSet](https://learn.microsoft.com/wi
 | 空闲私有工作集 | 1,004 KiB |
 | 含共享页的总工作集 | 约 8.4 MiB |
 
-以上数据来自一台测试电脑，测量时浮窗处于展开状态，显示缩放为 100%。实际占用会随系统环境、显示设置和使用状态变化。每次清理结束后都会释放临时进程列表。
+以上数据来自一台测试电脑，测量时浮窗处于展开状态，显示缩放为 100%。实际占用会随系统环境、显示设置和使用状态变化。每次清理结束后都会释放临时进程列表。启动后和清理结果消失时，浮窗也会收缩自身工作集。
 
 <details>
 <summary>本地设置与卸载</summary>

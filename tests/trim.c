@@ -144,10 +144,10 @@ static void checkButton(void) {
     MSG msg;
     CHECK(GetMessageW(&msg, w, WM_TIMER, WM_TIMER) > 0 && msg.wParam == VERIFY);
     windowProc(w, msg.message, msg.wParam, msg.lParam);
-    CHECK(reporting && !scanHeap && selections == 7);
+    CHECK(reporting && !scanHeap && selections == 9);
     ULONGLONG start = GetTickCount64();
     onClick(w);
-    CHECK(!scanHeap && selections == 7);
+    CHECK(!scanHeap && selections == 9);
     CHECK(GetMessageW(&msg, w, WM_TIMER, WM_TIMER) > 0 && msg.wParam == RESTORE);
     windowProc(w, msg.message, msg.wParam, msg.lParam);
     CHECK(!reporting && GetTickCount64() - start >= 2950);
@@ -157,32 +157,26 @@ static void checkButton(void) {
 }
 
 static void checkPolicy(void) {
-    CHECK(helperFolder(L"bin\\Worker.exe"));
-    CHECK(!helperFolder(L"bin\\other\\Worker.exe"));
-    CHECK(!helperFolder(L"binaries\\Worker.exe"));
-    App host = {.gui = TRUE, .eligible = TRUE, .path = L"C:\\App\\Host.exe"};
+    const WCHAR windows[] = L"C:\\Windows";
+    CHECK(inputMethod(L"C:\\Windows\\System32\\InputMethod\\CHS\\ChsIME.exe", windows, 10));
+    CHECK(inputMethod(L"C:\\Windows\\SystemApps\\CBS\\TextInputHost.exe", windows, 10));
+    CHECK(!inputMethod(L"C:\\Windows\\System32\\RuntimeBroker.exe", windows, 10));
+    CHECK(!inputMethod(L"C:\\App\\App.exe", windows, 10));
+    App host = {.eligible = TRUE, .plan = NORMAL_TRIM, .path = L"C:\\App\\Host.exe"};
+    App helper = {.eligible = TRUE, .plan = NORMAL_TRIM, .parent = &host,
+                  .path = L"C:\\App\\Helper.exe"};
     App runtime = {.eligible = TRUE, .web = TRUE, .plan = NORMAL_TRIM, .parent = &host,
                    .path = L"C:\\Microsoft\\EdgeWebView\\Application\\1\\msedgewebview2.exe"};
-    App renderer = runtime;
-    renderer.parent = &runtime;
-    CHECK(selectHost(&renderer) == &host && renderer.plan == IDLE_ONLY);
-    host.blocked = TRUE;
-    CHECK(!selectHost(&renderer));
-    host.blocked = FALSE;
-    host.hasWindow = TRUE;
-    CHECK(!selectHost(&renderer));
-    host.hasWindow = FALSE;
-    runtime.parent = NULL;
-    CHECK(!selectHost(&renderer));
-    runtime.parent = &host;
-    renderer.path = L"C:\\unrelated\\msedgewebview2.exe";
-    CHECK(!selectHost(&renderer));
-    host.plan = NORMAL_TRIM;
-    CHECK(!selectHost(&host));
-    host.windowless = TRUE;
+    CHECK(selectHost(&runtime) == &runtime && runtime.plan == IDLE_ONLY);
     CHECK(selectHost(&host) == &host && host.plan == IDLE_ONLY);
-    host.system = TRUE;
-    CHECK(!selectHost(&host));
+    host.main = (HWND)1;
+    host.plan = NORMAL_TRIM;
+    CHECK(selectHost(&host) == &host && host.plan == NORMAL_TRIM);
+    CHECK(selectHost(&helper) == &host && helper.plan == NORMAL_TRIM);
+    helper.path = L"C:\\App\\bin\\Helper.exe";
+    CHECK(selectHost(&helper) == &helper && helper.plan == IDLE_ONLY);
+    host.blocked = TRUE;
+    CHECK(!selectHost(&helper) && !selectHost(&runtime));
 
     CHECK(prepare() == 1);
     switched = TRUE;
@@ -193,8 +187,17 @@ static void checkPolicy(void) {
     CHECK(prepare() == 1);
     App *idle = findApp(fixture->pid[TRAY]);
     CHECK(idle && idle->anchor == idle && idle->sampled);
-    idle->transfers ^= 1;
-    CHECK(!quiet(idle));
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, idle->pid);
+    CHECK(p);
+    ULONG64 cycles = idle->cycles, transfers = idle->transfers;
+    Sleep(SAMPLE_MS);
+    CHECK(quiet(p, idle));
+    idle->transfers = transfers - IDLE_TRANSFERS - 1;
+    CHECK(!quiet(p, idle));
+    idle->transfers = transfers;
+    idle->cycles = cycles - ((__rdtsc() - sampleCycles) >> (IDLE_CPU_SHIFT - 2));
+    CHECK(!quiet(p, idle));
+    CloseHandle(p);
     endScan();
 }
 #endif
@@ -260,7 +263,14 @@ static int worker(int i, HANDLE mapping) {
         DWORD status;
         while ((status = WaitForSingleObject(fixture->wake[i], 2)) == WAIT_TIMEOUT) {
             CHECK(GetTickCount64() < deadline);
-            for (unsigned k = 0; k < size; k += 4096) (void)data[k];
+            // Stay well above the idle allowance on fast machines.
+            LARGE_INTEGER rate, from, now;
+            QueryPerformanceFrequency(&rate);
+            QueryPerformanceCounter(&from);
+            do {
+                for (unsigned k = 0; k < size; k += 4096) (void)data[k];
+                QueryPerformanceCounter(&now);
+            } while ((now.QuadPart - from.QuadPart) * 1000 < rate.QuadPart);
         }
         CHECK(status == WAIT_OBJECT_0);
     } else CHECK(WaitForSingleObject(fixture->wake[i], 30000) == WAIT_OBJECT_0);
@@ -365,7 +375,7 @@ int main(int argc, char **argv) {
     printf("System available delta after 300 ms: %+.2f MiB\n",
            ((LONGLONG)b.ullAvailPhys - (LONGLONG)a.ullAvailPhys) / 1048576.0);
     printf("Selected with helper foreground / visible / hidden: %d / %d / %d\n", active, visible, done);
-    int failed = active != 0 || visible != 0 || done != 4 + 3 * expanded || mapped - mappedAfter < 36;
+    int failed = active != 0 || visible != 0 || done != 4 + 5 * expanded || mapped - mappedAfter < 36;
     if (expanded && (idleTray - trayAfter < 18 || renderer - rendererAfter < 18)) failed = 1;
     puts("role         selections  private MiB before -> after    page revisit");
     for (int i = 0; i < COUNT; i++) {
@@ -374,7 +384,7 @@ int main(int argc, char **argv) {
         DWORD status;
         CHECK(GetExitCodeProcess(fixture->process[i], &status) && status == 0);
         BOOL target = i == CHILD || i == GRAND || i == HELPER || i == MAPPED ||
-                      (expanded && (i == SMALL || i == TRAY || i == RENDERER));
+                      (expanded && (i == TOOL || i == OUTSIDE || i == SMALL || i == TRAY || i == RENDERER));
         BOOL file = i == MAPPED || i == TRAY || i == RENDERER;
         BOOL ok = !hits[0][i] && !hits[1][i] && hits[2][i] == target &&
                   (!target || file || before[i] - after[i] >= (i == SMALL ? 1.5 : 12));
