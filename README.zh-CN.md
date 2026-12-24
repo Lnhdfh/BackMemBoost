@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Windows 11 桌面内存浮窗，单文件仅 <strong>101 KiB</strong>，支持一键清理后台应用内存。<br>
+  Windows 11 桌面内存浮窗，单文件仅 <strong>99.5 KiB</strong>，支持一键清理后台应用内存。<br>
   <strong>空闲时独占物理内存约 1 MiB</strong> · <strong>无需管理员权限</strong> · <strong>零第三方运行依赖</strong>
 </p>
 
@@ -28,7 +28,7 @@ BackMemBoost 在桌面上显示全机物理内存使用率。**只有左键单�
 2. 以普通用户身份双击运行，首次启动时浮窗位于主屏右下角。
 3. 按住左键拖动到合适的位置。先最小化希望清理的应用，再单击浮窗。每次单击都会检查**所有符合条件的后台应用**。
 
-**升级到 [v1.1.0](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.0)** 时，右键单击浮窗并选择**退出**，在原目录替换 EXE 后重新运行。已保存的位置和开机自启设置会保留。
+**升级到 [v1.1.1](https://github.com/Lnhdfh/BackMemBoost/releases/tag/v1.1.1)** 时，右键单击浮窗并选择**退出**，在原目录替换 EXE 后重新运行。已保存的位置和开机自启设置会保留。
 
 **系统要求**为 Windows 11 x64。清理功能使用的[私有工作集计数器](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)需要 Windows 11 22H2 安装 2023 年 9 月累积更新或更新版本。无法读取进程内存计数时，程序会跳过对应进程。
 
@@ -84,13 +84,13 @@ BackMemBoost 调用 Windows 的 [EmptyWorkingSet](https://learn.microsoft.com/wi
 
 [程序代码](BackMemBoost.c)仅调用 Windows 系统库。EXE 内置八种尺寸的[应用图标](docs/BackMemBoost.ico)，适配 Windows 不同显示缩放比例。免安装，无服务、驱动、联网代码或遥测。
 
-| v1.1.0 在 Windows 11 x64 上的测试项 | 实测值 |
+| v1.1.1 在 Windows Server 2022 x64 上的测试项 | 实测值 |
 | --- | ---: |
-| 单文件大小 | 101 KiB（103,424 字节） |
-| 空闲私有工作集 | 1,004 KiB |
-| 含共享页的总工作集 | 约 8.4 MiB |
+| 单文件大小 | 99.5 KiB（101,888 字节） |
+| 空闲私有工作集 | 148–156 KiB |
+| 含共享页的总工作集 | 404–424 KiB |
 
-以上数据来自一台测试电脑，测量时浮窗处于展开状态，显示缩放为 100%。实际占用会随系统环境、显示设置和使用状态变化。每次清理结束后都会释放临时进程列表。启动后和清理结果消失时，浮窗也会收缩自身工作集。
+以上数据来自一台测试电脑，测量时浮窗处于展开空闲状态，且已收缩自身工作集，操作浮窗时占用会上升。实际占用会随系统环境、显示设置和使用状态变化。每次清理结束后都会释放临时进程列表。启动后和清理结果消失时，浮窗也会收缩自身工作集。
 
 <details>
 <summary>本地设置与卸载</summary>
